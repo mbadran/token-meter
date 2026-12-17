@@ -791,9 +791,25 @@ CODEX_SESSIONS = os.path.join(CODEX_HOME, "sessions")
 CODEX_ARCHIVED_SESSIONS = os.path.join(CODEX_HOME, "archived_sessions")
 CODEX_INDEX = os.path.join(CODEX_HOME, "session_index.jsonl")
 CODEX_CONFIG = os.path.join(CODEX_HOME, "config.toml")
-CURSOR_PROJECTS = os.path.expanduser("~/.cursor/projects")
-CURSOR_STATE_DB = _PLATFORM_PATHS.cursor_state_db
-CURSOR_REQUEST_LOGS = _PLATFORM_PATHS.cursor_request_logs
+CURSOR_HOME = os.path.abspath(os.path.expanduser(
+    os.environ.get("CURSOR_HOME") or "~/.cursor"
+))
+_default_cursor_state_db = _PLATFORM_PATHS.cursor_state_db
+_default_cursor_request_logs = _PLATFORM_PATHS.cursor_request_logs
+CURSOR_PROJECTS = os.path.join(CURSOR_HOME, "projects")
+CURSOR_STATE_DB = os.path.abspath(os.path.expanduser(
+    os.environ.get("CURSOR_STATE_DB") or _default_cursor_state_db
+))
+CURSOR_REQUEST_LOGS = os.path.abspath(os.path.expanduser(
+    os.environ.get("CURSOR_REQUEST_LOGS") or _default_cursor_request_logs
+))
+CURSOR_AGENT_HOST_HOME = os.path.abspath(os.path.expanduser(
+    os.environ.get("CURSOR_AGENT_HOST_HOME") or "~/.grok/agent-host-daemon"
+))
+CURSOR_AGENT_HOST_PROJECTS = os.path.join(CURSOR_AGENT_HOST_HOME, "projects")
+CURSOR_AGENT_HOST_SESSIONS = os.path.join(CURSOR_AGENT_HOST_HOME, "sessions")
+CURSOR_CHATS_ROOT = os.path.join(CURSOR_HOME, "chats")
+CURSOR_AI_TRACKING_DB = os.path.join(CURSOR_HOME, "ai-tracking", "ai-code-tracking.db")
 # OpenCode keeps every session, message, and message part in one SQLite
 # database (WAL-mode, held open while OpenCode runs). Its relative database
 # override is rooted below the OpenCode XDG data directory, matching OpenCode.
@@ -3567,7 +3583,7 @@ def _cursor_compatibility():
         "cursor_enriched_groups": lambda *args: cursor_enriched_groups(*args),
         "cursor_model_call_count": lambda *args: cursor_model_call_count(*args),
         "cursor_price_variant": lambda *args: cursor_price_variant(*args),
-        "cursor_pricing_note": lambda *args: cursor_pricing_note(*args),
+        "cursor_pricing_note": lambda *args, **kwargs: cursor_pricing_note(*args, **kwargs),
         "cursor_prompt_breakdown": lambda *args: cursor_prompt_breakdown(*args),
         "cursor_timestamp": lambda *args: cursor_timestamp(*args),
         "cursor_tool_identity": lambda *args: cursor_tool_identity(*args),
@@ -3595,20 +3611,52 @@ def _cursor_compatibility():
     }
 
 
-def _cursor_adapter_for(projects_root=None, database_path=None, request_logs=None):
-    key = tuple(os.path.abspath(os.path.expanduser(path)) for path in (
+_CURSOR_PATH_DEFAULT = object()
+
+
+def _cursor_adapter_for(projects_root=None, database_path=None, request_logs=None,
+                         extra_projects_roots=_CURSOR_PATH_DEFAULT,
+                         agent_host_sessions=_CURSOR_PATH_DEFAULT,
+                         chats_root=_CURSOR_PATH_DEFAULT,
+                         ai_tracking_db=_CURSOR_PATH_DEFAULT):
+    # Scoping any primary path (projects_root, database_path, request_logs)
+    # nulls secondary agent-host / chats / ai-tracking defaults so they don't
+    # fall through to the user's real ~/.grok or ~/.cursor dirs.
+    scoped = any(x is not None for x in (projects_root, database_path, request_logs))
+    def _d(v, m):
+        return (None if scoped else m) if v is _CURSOR_PATH_DEFAULT else v
+    extras_in = _d(extra_projects_roots, (CURSOR_AGENT_HOST_PROJECTS,))
+    agent_host_sessions = _d(agent_host_sessions, CURSOR_AGENT_HOST_SESSIONS)
+    chats_root = _d(chats_root, CURSOR_CHATS_ROOT)
+    ai_tracking_db = _d(ai_tracking_db, CURSOR_AI_TRACKING_DB)
+    key_parts = tuple(os.path.abspath(os.path.expanduser(path)) for path in (
         projects_root or CURSOR_PROJECTS,
         database_path or CURSOR_STATE_DB,
         request_logs or CURSOR_REQUEST_LOGS,
     ))
+    if isinstance(extras_in, (str, os.PathLike)):
+        extras_in = (extras_in,)
+    extras = tuple(
+        os.path.abspath(os.path.expanduser(str(root)))
+        for root in (extras_in or ()) if str(root or "").strip()
+    )
+    secondary_paths = tuple(
+        os.path.abspath(os.path.expanduser(str(v))) if v else ""
+        for v in (agent_host_sessions, chats_root, ai_tracking_db)
+    )
+    key = key_parts + (extras,) + secondary_paths
     adapter = _cursor_native_adapters.get(key)
     if adapter is None:
         adapter = CursorRuntimeAdapter(
-            *key,
+            *key_parts,
             project_resolver=home_shorten,
             project_decoder=decode_cursor_project,
             compatibility=_cursor_compatibility(),
             path_cache=_recursive_path_cache,
+            extra_projects_roots=extras,
+            agent_host_sessions=secondary_paths[0] or None,
+            chats_root=secondary_paths[1] or None,
+            ai_tracking_db=secondary_paths[2] or None,
         )
         _cursor_native_adapters[key] = adapter
         if len(_cursor_native_adapters) > 8:
@@ -4151,7 +4199,9 @@ def source_from_path(path):
             "tool_namespaces": meta.get("tool_namespaces") or [],
         }
         return enrich_codex_model_identities([source])[0]
-    if path and path.startswith(os.path.expanduser("~/.cursor/")):
+    if path and (path.startswith(CURSOR_PROJECTS + os.sep)
+                 or path.startswith(CURSOR_AGENT_HOST_PROJECTS + os.sep)
+                 or path.startswith(os.path.expanduser("~/.cursor/"))):
         sid = os.path.basename(path).rsplit(".", 1)[0]
         adapter = _cursor_native_adapter()
         metadata = adapter.metadata_index().get(sid) or {}
@@ -4159,6 +4209,8 @@ def source_from_path(path):
         metadata_mtime = max(
             float(metadata.get("updated_at") or 0) / 1000.0,
             float(metadata.get("checkpoint_at") or 0) / 1000.0,
+            (float(metadata.get("created_at") or 0) / 1000.0
+             if metadata.get("fallback") else 0.0),
         )
         activity_mtime = max(safe_mtime(path), metadata_mtime)
         return {
@@ -4168,6 +4220,7 @@ def source_from_path(path):
             "project": home_shorten(metadata.get("project") or decode_cursor_project(project_dir)),
             "mtime": activity_mtime,
             "signature_mtime": activity_mtime,
+            "activity_ts": metadata_mtime or safe_mtime(path),
             "request_revision": adapter.request_revision_index().get(sid, ""),
             "trace_mtime": safe_mtime(path), "title": metadata.get("title") or None,
             "model": metadata.get("model") or "unknown",
@@ -9273,6 +9326,7 @@ def _source_inventory_roots():
         CODEX_SESSIONS,
         CODEX_ARCHIVED_SESSIONS,
         CURSOR_PROJECTS,
+        CURSOR_AGENT_HOST_PROJECTS,
         KIRO_SESSIONS,
         KIRO_AGENT_STORAGE,
         PI_AGENT_DIR,
@@ -11775,7 +11829,7 @@ def _read_api_filesystem_available(runtime):
             for store in ("claude-code-sessions", "local-agent-mode-sessions")
         )),
         "codex": ((CODEX_SESSIONS, 3),),
-        "cursor": ((CURSOR_PROJECTS, 4),),
+        "cursor": ((CURSOR_PROJECTS, 4), (CURSOR_AGENT_HOST_PROJECTS, 4)),
         "kiro": ((KIRO_SESSIONS, 3), (KIRO_AGENT_STORAGE, 3)),
         "pi": ((PI_AGENT_DIR, 0), (os.path.join(PI_AGENT_DIR, "sessions"), 3)),
         "agy": ((AGY_BRAIN_DIR, 3),),

@@ -311,6 +311,26 @@ skills, so the package targets Claude Code.
 Full details: [User guide](specs/USER_GUIDE.md#data-and-evidence) ·
 [Security policy](specs/SECURITY.md).
 
+## Known limitation: recent Cursor builds hide local token counts
+
+Recent Cursor and Agent Host builds stopped writing `composerHeaders` token counts
+to `state.vscdb`, and the newer local stores Token Meter also reads
+(`~/.cursor/projects/*/agent-transcripts`, `~/.grok/agent-host-daemon`,
+`~/.cursor/chats`, and `~/.cursor/ai-tracking/ai-code-tracking.db`) do not persist
+input, output, or cache token counts.
+
+Token Meter recovers each session's title, project, model, and timestamps from
+those local stores, so sessions still appear under **Sessions** with the right
+identity. When no local usage evidence is available, cost and context are shown
+honestly as unavailable (`--`, not `$0`) instead of guessed. A session's cost
+becomes measured again as soon as `composerHeaders` or
+`cursor.requestTraces.log` records local usage for it.
+
+When Cursor enables `cursor.storage.authTokenEncryptionAtRest`, the local
+`cursorAuth/accessToken` is encrypted at rest in `state.vscdb`. Token Meter does
+not decrypt it, so remaining Cursor quota cannot be read locally and the
+dashboard says so explicitly on the Cursor row.
+
 ## Documentation
 
 | Document | Covers |

@@ -337,9 +337,28 @@ def cursor_model_call_count(bubbles):
     return max(len(call_ids), int(has_model_activity))
 
 
-def cursor_pricing_note(model, variant, supported):
+CURSOR_PRICING_REASON_NOTES = {
+    "transcript_only": (
+        "Cursor's database was not read, so cost and input are unavailable "
+        "from the transcript alone."
+    ),
+    "speed_variant_not_recorded": (
+        "Cost unavailable: Cursor did not record the speed setting for this model."
+    ),
+    "max_mode_unpriced": (
+        "Cost unavailable: no Max Mode rate is configured for this model."
+    ),
+    "no_context": (
+        "Cost and input unavailable: Cursor recorded no context size for this session."
+    ),
+}
+
+
+def cursor_pricing_note(model, variant, supported, reason=""):
     basis = "one context snapshot per execution plus trace-visible model text"
-    if not supported:
+    if reason in CURSOR_PRICING_REASON_NOTES:
+        return CURSOR_PRICING_REASON_NOTES[reason]
+    if reason == "model_unpriced" or not supported:
         return f"Local Cursor token estimate ({basis}); no configured public rate for {model}."
     rate = "selected-model public API rates"
     if variant == "max":
